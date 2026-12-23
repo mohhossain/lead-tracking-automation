@@ -1,9 +1,12 @@
 from contextlib import asynccontextmanager
 import json
 import sqlite3
+import subprocess
+import sys
+from pathlib import Path
 from typing import Any, List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -70,6 +73,14 @@ def serialize_lead(row: sqlite3.Row) -> dict[str, Any]:
     d["socials_json"] = _parse_json(d.get("socials_json"), {})
     d["pain_points"] = _parse_json(d.get("pain_points"), [])
     return d
+
+
+def make_drafts() -> None:
+    root = Path(__file__).resolve().parent
+    (root / "logs").mkdir(exist_ok=True)
+    with open(root / "logs" / "outreach.log", "a") as log:
+        subprocess.run([sys.executable, str(root / "outreach.py"), "draft"], cwd=root,
+                       stdin=subprocess.DEVNULL, stdout=log, stderr=log)
 
 
 class LeadCreate(BaseModel):
@@ -306,7 +317,7 @@ def create_lead(payload: LeadCreate) -> dict[str, Any]:
 
 
 @app.patch("/leads/{lead_id}")
-def update_lead(lead_id: int, payload: LeadUpdate) -> dict[str, Any]:
+def update_lead(lead_id: int, payload: LeadUpdate, tasks: BackgroundTasks) -> dict[str, Any]:
     updates = payload.model_dump(exclude_unset=True)
     if not updates:
         raise HTTPException(status_code=400, detail="No fields provided to update")
@@ -331,11 +342,12 @@ def update_lead(lead_id: int, payload: LeadUpdate) -> dict[str, Any]:
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Lead not found")
         row = conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
+    tasks.add_task(make_drafts)
     return serialize_lead(row)
 
 
 @app.post("/leads/bulk-status")
-def bulk_update_status(payload: BulkStatusUpdate) -> dict[str, Any]:
+def bulk_update_status(payload: BulkStatusUpdate, tasks: BackgroundTasks) -> dict[str, Any]:
     if payload.status not in VALID_STATUSES:
         raise HTTPException(status_code=400, detail=f"Invalid status: {payload.status}")
 
@@ -345,6 +357,7 @@ def bulk_update_status(payload: BulkStatusUpdate) -> dict[str, Any]:
             f"UPDATE leads SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
             [payload.status, *payload.ids],
         )
+    tasks.add_task(make_drafts)
     return {"updated": cur.rowcount, "status": payload.status}
 
 

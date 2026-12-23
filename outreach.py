@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
+import hashlib
 import os
 import random
 import re
@@ -36,6 +38,8 @@ def init_tables() -> None:
             draft_id TEXT, thread_id TEXT,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP,
             sent_at TEXT)""")
+        if "content" not in [r[1] for r in c.execute("PRAGMA table_info(outreach)")]:
+            c.execute("ALTER TABLE outreach ADD COLUMN content TEXT")
 
 
 def gmail():
@@ -82,9 +86,9 @@ def build_raw(lead) -> str:
 
 
 def queue(service, limit: int | None, send: bool) -> None:
-    missing = [k for k in ("FROM_EMAIL", "POSTAL_ADDRESS") if not os.getenv(k, "").strip()]
-    if missing:
-        sys.exit(f"Set {', '.join(missing)} in .env first.")
+    # missing = [k for k in ("FROM_EMAIL", "POSTAL_ADDRESS") if not os.getenv(k, "").strip()]
+    # if missing:
+    #     sys.exit(f"Set {', '.join(missing)} in .env first.")
     cap = int(os.getenv("DAILY_CAP", "10"))
     with get_conn() as c:
         used = c.execute(
@@ -115,6 +119,8 @@ def queue(service, limit: int | None, send: bool) -> None:
             c.execute("INSERT INTO outreach (lead_id, email, state) VALUES (?, ?, ?)",
                       (lead["id"], email, "sending" if send else "creating"))
         seen.add(email)
+        with get_conn() as c:
+            c.execute("UPDATE outreach SET content=? WHERE lead_id=?", (fingerprint(lead), lead["id"]))
         body = {"raw": build_raw(lead)}
         users = service.users()
         if send:
@@ -133,6 +139,78 @@ def queue(service, limit: int | None, send: bool) -> None:
         done += 1
         print(f"{'sent' if send else 'drafted'} #{lead['id']} {lead['business_name']} <{email}>")
     print(f"{done} processed (daily cap {cap}, {used} already used)")
+
+
+def fingerprint(lead) -> str:
+    text = "\x00".join(str(lead[k]) for k in ("contact_email", "subject", "body"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def refresh_drafts(service) -> None:
+    """Rewrite a Gmail draft when its lead was edited in the tracker."""
+    with get_conn() as c:
+        rows = c.execute(
+            "SELECT l.*, o.draft_id, o.content FROM outreach o JOIN leads l ON l.id = o.lead_id "
+            "WHERE o.state = 'drafted'").fetchall()
+    for r in rows:
+        if not (r["contact_email"] and r["subject"] and r["body"]):
+            continue
+        new = fingerprint(r)
+        if r["content"] == new:
+            continue
+        with get_conn() as c:
+            if suppressed(c, r["contact_email"].lower()):
+                continue
+        thread = None
+        if r["content"]:  # drafts made before this upgrade are only recorded
+            res = service.users().drafts().update(
+                userId="me", id=r["draft_id"], body={"message": {"raw": build_raw(r)}}).execute()
+            thread = res["message"]["threadId"]
+            print(f"updated draft #{r['id']}")
+        with get_conn() as c:
+            c.execute("UPDATE outreach SET content=?, email=?, thread_id=coalesce(?, thread_id) WHERE lead_id=?",
+                      (new, r["contact_email"].lower(), thread, r["id"]))
+
+
+def send_drafts(service) -> None:
+    """Send the Gmail drafts of leads that are still approved."""
+    cap = int(os.getenv("DAILY_CAP", "10"))
+    with get_conn() as c:
+        rows = c.execute(
+            "SELECT o.lead_id, o.draft_id, o.email FROM outreach o JOIN leads l ON l.id = o.lead_id "
+            "WHERE o.state = 'drafted' AND l.status = 'approved' ORDER BY l.fit_score DESC").fetchall()
+    for row in rows:
+        with get_conn() as c:
+            sent_today = c.execute(
+                "SELECT COUNT(*) FROM outreach WHERE date(sent_at, 'localtime') = date('now', 'localtime')"
+            ).fetchone()[0]
+            if sent_today >= cap:
+                print(f"Daily cap of {cap} reached.")
+                return
+            if suppressed(c, row["email"]):
+                print(f"skip {row['email']} (suppressed)")
+                continue
+            c.execute("UPDATE outreach SET state='sending' WHERE lead_id=?", (row["lead_id"],))
+        res = service.users().drafts().send(userId="me", body={"id": row["draft_id"]}).execute()
+        with get_conn() as c:
+            c.execute("UPDATE outreach SET state='sent', thread_id=?, sent_at=CURRENT_TIMESTAMP WHERE lead_id=?",
+                      (res["threadId"], row["lead_id"]))
+            set_status(c, row["lead_id"], "sent")
+        print(f"sent {row['email']}", flush=True)
+        time.sleep(random.uniform(30, 90))
+
+
+def confirm_send() -> bool:
+    with get_conn() as c:
+        rows = c.execute(
+            "SELECT l.business_name, l.contact_email FROM leads l LEFT JOIN outreach o ON o.lead_id = l.id "
+            "WHERE l.status='approved' AND l.is_demo=0 AND (o.state IS NULL OR o.state='drafted')").fetchall()
+    if not rows:
+        print("Nothing waiting to be sent.")
+        return False
+    for r in rows:
+        print(f"  {r['business_name']} <{r['contact_email']}>")
+    return input(f"Send these (up to the daily cap)? [y/N] ").strip().lower() == "y"
 
 
 def set_status(conn, lead_id: int, status: str) -> None:
@@ -230,13 +308,21 @@ def main() -> None:
             for r in c.execute("SELECT status, COUNT(*) n FROM leads WHERE is_demo=0 GROUP BY status"):
                 print(f"{r['status']:10} {r['n']}")
         return
+    lock = open(ROOT / ".gmail.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
     service = gmail()
     if args.command == "auth":
         print("Signed in as", service.users().getProfile(userId="me").execute()["emailAddress"])
         return
     sync(service)  # always pick up opt-outs before queuing anything
-    if args.command != "sync":
-        queue(service, args.max, send=args.command == "send")
+    if args.command == "draft":
+        refresh_drafts(service)
+        queue(service, args.max, send=False)
+    elif args.command == "send":
+        refresh_drafts(service)
+        if confirm_send():
+            send_drafts(service)
+            queue(service, args.max, send=True)
 
 
 if __name__ == "__main__":

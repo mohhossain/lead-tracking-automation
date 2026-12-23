@@ -23,5 +23,8 @@ if [[ -f queries.txt ]]; then
   done < queries.txt
 fi
 
+# New targets picked by Qwen.
+python find_targets.py --searches 3 --limit 10 || echo "target search failed"
+
 python outreach.py draft
 python outreach.py status
