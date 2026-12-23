@@ -521,14 +521,17 @@ def ollama_audit_and_draft(
             json={
                 "model": model,
                 "prompt": prompt_text,
-                "format": "json",
+                # No "format": Ollama can ignore it for qwen3.5 when thinking is off.
+                "think": False,
                 "stream": False,
-                "options": {"temperature": temp},
+                "options": {"temperature": temp, "num_ctx": 8192},
             },
-            timeout=90.0,
+            timeout=300.0,
         )
         resp.raise_for_status()
-        parsed = json.loads(resp.json().get("response", "{}"))
+        raw = resp.json().get("response", "")
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        parsed = json.loads(match.group(0), strict=False) if match else None
         if not isinstance(parsed, dict):
             return None
         score = max(1, min(10, int(round(float(parsed.get("fit_score", 5))))))
@@ -843,7 +846,7 @@ def main() -> None:
     parser.add_argument("--no-crawl", action="store_true", help="Skip crawling business websites")
     parser.add_argument("--require-email", action="store_true", help="Skip saving leads without an email")
     parser.add_argument("--redraft", action="store_true", help="Overwrite existing unsent drafts")
-    parser.add_argument("--model", default=os.getenv("OLLAMA_MODEL", "qwen2.5-coder:7b"))
+    parser.add_argument("--model", default=os.getenv("OLLAMA_MODEL", "qwen3.5:9b"))
     args = parser.parse_args()
 
     init_db()

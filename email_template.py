@@ -28,6 +28,8 @@ def build_email_parts(
     ).strip()
     opt_out_email = os.getenv("OPT_OUT_MAILTO", "mohammad@omnaslabs.com").strip()
 
+    postal = os.getenv("POSTAL_ADDRESS", "").strip() or "Queens, NY"
+
     sep = "&" if "?" in demo_base else "?"
     params = ["ref=outreach"]
     if lead_id is not None:
@@ -55,7 +57,7 @@ def build_email_parts(
         f"{cta_plain}\n\n"
         "--\n"
         "Mohammad Hossain — Founder, Omnas Labs\n"
-        "Queens, NY | omnaslabs.com | 929-262-1882\n"
+        f"{postal} | omnaslabs.com | 929-262-1882\n"
         f"Opt out: reply 'unsubscribe' or email {opt_out_email}"
     ).strip()
 
@@ -105,7 +107,7 @@ def build_email_parts(
                 <hr style="border:none;border-top:1px solid #e4e4e7;margin:24px 0 16px 0;">
                 <div style="font-size:13px;line-height:1.5;color:#3f3f46;">
                   <strong>Mohammad Hossain</strong> — Founder, Omnas Labs<br>
-                  Queens, NY · <a href="https://omnaslabs.com" style="color:#111827;">omnaslabs.com</a> · 929-262-1882
+                  {html.escape(postal)} · <a href="https://omnaslabs.com" style="color:#111827;">omnaslabs.com</a> · 929-262-1882
                 </div>
                 <div style="font-size:12px;line-height:1.5;color:#71717a;margin-top:12px;">
                   Don't want follow-ups? <a href="{html.escape(unsub_mailto)}" style="color:#52525b;">Unsubscribe</a> or reply “unsubscribe”.

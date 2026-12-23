@@ -9,3 +9,10 @@ leadgen.db-shm
 *.log
 web/node_modules/
 web/.next/
+
+credentials.json
+token.json
+client_secret*.json
+logs/
+.run.lock
+queries.txt
