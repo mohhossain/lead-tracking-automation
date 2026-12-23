@@ -52,7 +52,7 @@ def gmail():
         if not sys.stdin.isatty():
             sys.exit("Gmail login needed: run `python outreach.py auth` in a terminal.")
         flow = InstalledAppFlow.from_client_secrets_file(str(secret), SCOPES)
-        creds = flow.run_local_server(port=8765, open_browser=False)
+        creds = flow.run_local_server(port=8799, open_browser=False)
     token.write_text(creds.to_json())
     token.chmod(0o600)
     return build("gmail", "v1", credentials=creds, cache_discovery=False)
