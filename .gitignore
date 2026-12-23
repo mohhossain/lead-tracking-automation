@@ -1,0 +1,11 @@
+.venv/
+.env
+__pycache__/
+*.pyc
+leadgen.db
+leadgen.db-wal
+leadgen.db-shm
+*.csv
+*.log
+web/node_modules/
+web/.next/
