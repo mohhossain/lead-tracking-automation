@@ -311,6 +311,39 @@ def crawl_site(url: str, domain: str, client: httpx.Client) -> dict[str, Any]:
     }
 
 
+def site_observations(rec: dict[str, Any], page_text: str) -> list[str]:
+    """Facts safe to mention. A missing feature is only reported as 'not seen' on pages actually read."""
+    wt = rec["website_type"]
+    if wt == "none":
+        return ["No website is listed on the Google business profile."]
+    if wt == "social_only":
+        return ["The Google profile links to a social media page instead of a website."]
+    if wt == "platform_page":
+        return ["The Google profile links to a third-party platform page instead of the business's own site."]
+    if not page_text:
+        return []
+    tech = set(rec.get("tech_signals") or [])
+    text = page_text.lower()
+    seen: list[str] = []
+    missing: list[str] = []
+    booking = tech & {"ServiceTitan", "Housecall Pro", "Jobber", "Calendly", "Acuity", "OpenTable", "Zocdoc"}
+    if booking or re.search(r"book (online|now|an appointment)|schedule (online|service|now)", text):
+        seen.append("Online booking or scheduling is offered.")
+    else:
+        missing.append("online booking")
+    if tech & {"Podium", "Intercom", "Tawk.to", "Zendesk"}:
+        seen.append("A chat tool is on the site.")
+    else:
+        missing.append("a chat or instant reply option")
+    if re.search(r"(free|request an?|get an?) (estimate|quote)", text):
+        seen.append("The site invites people to request an estimate or quote.")
+    if re.search(r"24/7|24 hours|emergency service", text):
+        seen.append("The site advertises emergency or around-the-clock service.")
+    if rec.get("has_ios_app") or rec.get("has_android_app"):
+        seen.append("The business links to a mobile app.")
+    return seen + [f"Did not see {m} on the pages checked." for m in missing]
+
+
 def compute_scale_tier(review_count: int, locations: int) -> str:
     if locations >= 3 or review_count >= 500:
         return "large_or_multi"
@@ -405,8 +438,6 @@ BANNED_DRAFT_PHRASES = (
     "email system",
     "set up a quick 10-minute call",
     "i hope this email finds you",
-    "blog",
-    "mobile app",
     "front-end",
     "frontend",
     "back-end",
@@ -432,6 +463,9 @@ BANNED_DRAFT_PHRASES = (
     "might be a bit outdated",
     "what do you think?",
     "we can help you",
+    "overdue",
+    "outdated",
+    "losing leads",
 )
 
 
@@ -445,7 +479,7 @@ def _draft_issues(subject: str, body: str) -> list[str]:
     issues: list[str] = []
     combined = f"{subject}\n{body}".lower()
     for phrase in BANNED_DRAFT_PHRASES:
-        if phrase in combined:
+        if re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", combined):
             issues.append(f"banned phrase: {phrase}")
     if re.search(r"\b(their|they lack|they offer|the company)\b", body.lower()):
         issues.append("third-person phrasing")
@@ -464,54 +498,36 @@ def ollama_audit_and_draft(
     model: str,
     client: httpx.Client,
 ) -> Optional[dict[str, Any]]:
-    tech = set(rec.get("tech_signals") or [])
-    wt = rec["website_type"]
-    has_booking_crm = bool(
-        tech
-        & {
-            "ServiceTitan",
-            "Housecall Pro",
-            "Jobber",
-            "HubSpot",
-            "Calendly",
-            "Acuity",
-            "OpenTable",
-            "Zocdoc",
-        }
-    )
-    has_chat = bool(tech & {"Podium", "Intercom", "Tawk.to", "Zendesk"})
-
-    site_state = "has_site" if wt == "own_domain" else "no_site"
-
     facts = {
         "business_name": rec["business_name"],
         "category": rec.get("primary_type"),
-        "address": rec.get("address"),
         "rating": rec.get("rating"),
         "review_count": rec.get("review_count"),
-        "scale_tier": rec.get("scale_tier"),
-        "site_state": site_state,
-        "booking_or_crm_detected": has_booking_crm,
-        "live_chat_detected": has_chat,
-        "site_excerpt": page_text[:1800],
+        "observations": site_observations(rec, page_text),
+        "site_excerpt": page_text[:2500],
     }
 
     draft_prompt = (
-        "You are Mohammad from Omnas Labs in Queens, NY (omnaslabs.com). Write a direct cold email "
-        "selling a full-stack business operating system—not just a website.\n"
-        "The full solution covers: (1) an upgraded site if they have one (explicitly stating it is "
-        "overdue for an upgrade) or a lean intake/booking site if they don't, (2) CRM & pipeline "
-        "lead tracking, (3) missed-call/form SMS & email follow-up automation, and (4) AI intake, "
-        "quoting/triage, and review requests.\n"
-        "Strict rules:\n"
-        "- Everyday plain language only. Zero tech jargon (no frameworks, code, pixels, APIs, CMS).\n"
-        "- Never compliment or praise their current business, ratings, or site.\n"
-        "- Never write third-person ('their site', 'they offer') or agency clichés ('we can help you', "
-        "'what do you think?', 'doing great', 'might be a bit outdated').\n"
-        "- No greeting ('Hello,'), no sign-off, no signature.\n"
-        "- 3 short paragraphs separated by \\n\\n (85-135 words total): hook from facts, full-system "
-        "leakage + fix, low-pressure ask (e.g. whether a quick teardown of their lead flow makes sense).\n"
-        'Return JSON: {"summary": str, "pain_points": [str], "fit_score": int, "subject": str, "body": str}\n'
+        "You are Mohammad from Omnas Labs (omnaslabs.com). Analyze this business, then write a short cold email.\n"
+        "Services:\n"
+        "A. Business automation: missed-call and form follow-up, reminders, estimates, review requests.\n"
+        "B. CRM: one place to track every lead and customer.\n"
+        "C. Website overhaul, including online booking and intake.\n"
+        "D. Custom apps for customers or staff.\n"
+        "E. AI: answering common questions, taking intake, sorting and drafting quotes.\n"
+        "Step 1: from the observations and site excerpt, work out what they do and what they already have.\n"
+        "Step 2: pick the ONE or TWO services that fit this kind of business best. Never list them all, "
+        "and never pitch something they already have.\n"
+        "Step 3: write the email.\n"
+        "Rules:\n"
+        "- Open with one concrete detail from the facts.\n"
+        "- State only what the facts show. For missing features say 'I didn't see...'. "
+        "Never claim they lose leads, miss calls or have an outdated site; ask or say what usually helps.\n"
+        "- Plain language, speak to them as 'you', no jargon, no flattery, no greeting or sign-off.\n"
+        "- 3 short paragraphs separated by \\n\\n, 70-120 words, ending with one easy question.\n"
+        "- pain_points: the opportunities you found, each tied to an observation.\n"
+        "- fit_score: 1-10, how much these services would plausibly help.\n"
+        'Return only JSON: {"summary": str, "pain_points": [str], "fit_score": int, "subject": str, "body": str}\n'
         f"Facts:\n{json.dumps(facts, ensure_ascii=False)}"
     )
 
@@ -553,9 +569,9 @@ def ollama_audit_and_draft(
             critic_prompt = (
                 "Rewrite this cold email draft to fix every issue below while keeping the exact facts.\n"
                 f"Issues to fix: {', '.join(issues)}\n"
-                "Rules: Omnas Labs whole-solution pitch (overdue site upgrade if site_state=='has_site', "
-                "CRM lead tracking, automated follow-ups, AI intake/triage/reviews). No compliments, "
-                "no tech jargon, no greeting, no sign-off, 3 short paragraphs separated by \\n\\n.\n"
+                "Rules: pitch only the one or two services already chosen, claim nothing the facts do not show, "
+                "no compliments, no jargon, no greeting, no sign-off, 70-120 words in 3 short paragraphs "
+                "separated by \\n\\n.\n"
                 f"Current subject: {out['subject']}\n"
                 f"Current body:\n{out['body']}\n"
                 f"Facts:\n{json.dumps(facts, ensure_ascii=False)}\n"
